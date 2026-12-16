@@ -15,8 +15,7 @@ import { getAllHotasInputs, DEFAULT_JOYSTICK_BUTTONS, DEFAULT_THROTTLE_BUTTONS, 
 import { getMouseProfile, getProfileButtonSet } from './mouseProfiles';
 import { getHotasProfile, getEffectiveHotasCounts, getHotasProfileInputSet } from './hotasProfiles';
 import { useSettings, isMobile } from './useSettings';
-import { exportJSON, importFile } from './export';
-import { GAME_PRESETS } from './gamePresets';
+import { exportJSON, importFile, sanitizeSharedLayout } from './export';
 import { encodeShareUrl, decodeShareHash } from './share';
 import { DEFAULT_BINDINGS } from './defaultBindings';
 import { getKeys, getLayout as getKbLayout } from './keyboardLayouts';
@@ -58,12 +57,12 @@ export default function App() {
     bindings, keyColors, mouseBindings, hotasBindings, recentColors,
     addOrUpdate, remove, reorderBindings, updateAction,
     replaceActiveBindings, replaceFormats, retagModifiers, removeOrphanBindings, removeOrphanMouseBindings,
-    setKeyColor, clearKeyColor, restoreKeyColor, addRecentColor,
+    setKeyColor, clearKeyColor, addRecentColor,
     addOrUpdateMouseBinding, removeMouseBinding, updateMouseAction, reorderMouseBindings,
     addOrUpdateHotasBinding, removeHotasBinding, removeHotasModifier, updateHotasAction, reorderHotasBindings,
     removeOrphanHotasBindings,
     resetFormats,
-    undo, redo,
+    undo, redo, batch, beginBatch, commitBatch, rollbackBatch,
   } = useFormats();
 
   const { settings, setSplitModifiers, setPhysicalLayout, setLanguage, setUiLanguage, setWarnCrossFormatConflicts, setShowMouseBindings, setMouseModel, setShowHotasBindings, setHotasModel, setJoystickButtonCount, setThrottleButtonCount, setPedalsButtonCount, resetSettings } = useSettings();
@@ -107,13 +106,18 @@ export default function App() {
 
   useEffect(() => {
     function onKeyDown(e) {
-      const tag = document.activeElement?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key === 'z') {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      // Leave native text undo alone while typing.
+      const el = document.activeElement;
+      if (el?.tagName === 'INPUT' || el?.tagName === 'TEXTAREA' || el?.isContentEditable) return;
+      // Don't change the layout underneath an open dialog.
+      if (document.querySelector('.modal-backdrop')) return;
+      // Compare case-insensitively: Caps Lock and Shift both report "Z".
+      const key = e.key.toLowerCase();
+      if (key === 'z' && !e.shiftKey) {
         e.preventDefault();
         undo();
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key === 'y') {
+      } else if (key === 'y' || (key === 'z' && e.shiftKey)) {
         e.preventDefault();
         redo();
       }
@@ -141,7 +145,9 @@ export default function App() {
   useEffect(() => {
     const hash = window.location.hash;
     if (!hash || !hash.includes('layout=')) return;
-    decodeShareHash(hash).then(result => {
+    decodeShareHash(hash).then(decoded => {
+      // The payload comes from a URL anyone can craft — validate it like a file import.
+      const result = sanitizeSharedLayout(decoded);
       if (!result) return;
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
       if (hasCustomSession(formats, layoutName)) {
@@ -155,8 +161,10 @@ export default function App() {
 
   function applySharedImport(result) {
     if (result.formats) {
-      replaceFormats(result.formats);
-      retagModifiers(settings.splitModifiers);
+      batch(() => {
+        replaceFormats(result.formats);
+        retagModifiers(settings.splitModifiers);
+      });
     }
     if (result.layoutName !== undefined) handleLayoutNameChange(result.layoutName);
     if (result.physicalLayout) setPhysicalLayout(result.physicalLayout);
@@ -186,9 +194,12 @@ export default function App() {
     if (!file) return;
     importFile(file, settings.uiLanguage || settings.language)
       .then(result => {
+        // Replacing and retagging are one user action — one undo step.
         if (result.type === 'full') {
-          replaceFormats(result.data.formats);
-          retagModifiers(settings.splitModifiers);
+          batch(() => {
+            replaceFormats(result.data.formats);
+            retagModifiers(settings.splitModifiers);
+          });
           handleLayoutNameChange(result.data.layoutName || '');
           if (result.data.physicalLayout) setPhysicalLayout(result.data.physicalLayout);
           if (result.data.language)       setLanguage(result.data.language);
@@ -197,33 +208,22 @@ export default function App() {
           if (result.data.formats?.some(f => f.mouseBindings?.length > 0)) setShowMouseBindings(true);
           if (result.data.formats?.some(f => f.hotasBindings?.length > 0)) setShowHotasBindings(true);
         } else if (result.type === 'formats') {
-          replaceFormats(result.data);
-          retagModifiers(settings.splitModifiers);
+          batch(() => {
+            replaceFormats(result.data);
+            retagModifiers(settings.splitModifiers);
+          });
           if (result.data.some(f => f.mouseBindings?.length > 0)) setShowMouseBindings(true);
           if (result.data.some(f => f.hotasBindings?.length > 0)) setShowHotasBindings(true);
         } else {
-          replaceActiveBindings(result.data);
-          retagModifiers(settings.splitModifiers);
+          batch(() => {
+            replaceActiveBindings(result.data);
+            retagModifiers(settings.splitModifiers);
+          });
         }
         setSelectedId(null);
         setActivePreset(null);
       })
       .catch(err => showError(err.message));
-    e.target.value = '';
-  }
-
-  function handleGameImport(e) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const preset = GAME_PRESETS.find(p => p.id === activePreset);
-    if (!preset?.importFn) return;
-    const reader = new FileReader();
-    reader.onload = ev => {
-      const bindings = preset.importFn(ev.target.result);
-      replaceActiveBindings(bindings);
-      setSelectedId(null);
-    };
-    reader.readAsText(file);
     e.target.value = '';
   }
 
@@ -241,7 +241,11 @@ export default function App() {
 
   const handleKeyClick = useCallback((keyId) => {
     modalOriginalColor.current = keyColors[keyId];
+    // Colour changes apply live while the dialog is open; group them with the
+    // eventual save into one undo step (or none at all on cancel).
+    beginBatch();
     setModalKey(keyId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- beginBatch only queues a state update
   }, [keyColors]);
 
   function handleSave(key, mods, action) {
@@ -253,13 +257,13 @@ export default function App() {
     if (newColor && newColor !== KEY_COLOR_NONE && newColor !== modalOriginalColor.current) {
       addRecentColor(newColor);
     }
+    commitBatch();
     setModalKey(null);
   }
 
   function handleModalCancel() {
-    restoreKeyColor(modalKey, modalOriginalColor.current);
-    const pair = getModPair(modalKey);
-    if (pair) restoreKeyColor(pair, modalOriginalColor.current);
+    // Puts back every colour touched while the dialog was open.
+    rollbackBatch();
     setModalKey(null);
   }
 
@@ -275,8 +279,10 @@ export default function App() {
   }
 
   function handleLoadPreset(preset) {
-    replaceFormats(preset.formats.map(f => ({ name: f.name, bindings: f.bindings, keyColors: f.keyColors ?? {}, mouseBindings: f.mouseBindings ?? [], hotasBindings: f.hotasBindings ?? [] })));
-    retagModifiers(settings.splitModifiers);
+    batch(() => {
+      replaceFormats(preset.formats.map(f => ({ name: f.name, bindings: f.bindings, keyColors: f.keyColors ?? {}, mouseBindings: f.mouseBindings ?? [], hotasBindings: f.hotasBindings ?? [] })));
+      retagModifiers(settings.splitModifiers);
+    });
     if (preset.layoutName) handleLayoutNameChange(preset.layoutName);
     setActivePreset(preset.id);
     setDeleteLocked(true);
@@ -302,10 +308,13 @@ export default function App() {
   }
 
   const handleShare = useCallback(() => {
-    encodeShareUrl(formats, layoutName, settings).then(url => {
-      setShareUrl(url);
-      setShowShare(true);
-    });
+    encodeShareUrl(formats, layoutName, settings)
+      .then(url => {
+        setShareUrl(url);
+        setShowShare(true);
+      })
+      .catch(err => showError(err.message));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- showError only touches refs and setters
   }, [formats, layoutName, settings]);
 
   function handleLayoutChange(newId) {
@@ -440,7 +449,6 @@ export default function App() {
         <HeaderNav
           t={t} formats={formats} layoutName={layoutName} settings={settings} activePreset={activePreset}
           onImportFile={handleImport}
-          onGameImportFile={handleGameImport}
           onSelectPreset={handleLoadPreset}
           onShare={handleShare}
           onOpenHelp={() => setShowHelp(true)}

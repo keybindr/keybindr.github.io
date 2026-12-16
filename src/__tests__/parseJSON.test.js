@@ -65,13 +65,13 @@ describe('parseJSON — v5 full format', () => {
   });
 
   it('preserves mouseModel', () => {
-    const result = parseJSON(makeV5Payload({ mouseModel: 'logitech-g502' }));
-    expect(result.data.mouseModel).toBe('logitech-g502');
+    const result = parseJSON(makeV5Payload({ mouseModel: 'logitech-g502x-plus' }));
+    expect(result.data.mouseModel).toBe('logitech-g502x-plus');
   });
 
   it('preserves hotasModel', () => {
-    const result = parseJSON(makeV5Payload({ hotasModel: 'virpil-cm3' }));
-    expect(result.data.hotasModel).toBe('virpil-cm3');
+    const result = parseJSON(makeV5Payload({ hotasModel: 'virpil-vpc' }));
+    expect(result.data.hotasModel).toBe('virpil-vpc');
   });
 
   it('parses keyboard bindings with sorted modifiers', () => {

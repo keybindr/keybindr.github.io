@@ -10,6 +10,34 @@ function fromB64url(str) {
   return atob(str.replace(/-/g, '+').replace(/_/g, '/'));
 }
 
+function bytesToBinary(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return bin;
+}
+
+function binaryToBytes(bin) {
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+// btoa() only accepts Latin-1, so text is UTF-8 encoded first — otherwise any
+// Cyrillic, CJK, or symbol character in a layout makes it throw.
+function utf8ToB64url(str) {
+  return toB64url(bytesToBinary(new TextEncoder().encode(str)));
+}
+
+function b64urlToUtf8(str) {
+  const bin = fromB64url(str);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(binaryToBytes(bin));
+  } catch {
+    // Links created before UTF-8 encoding was added hold raw Latin-1.
+    return bin;
+  }
+}
+
 async function gzipB64(str) {
   const bytes = new TextEncoder().encode(str);
   const cs = new CompressionStream('gzip');
@@ -17,16 +45,11 @@ async function gzipB64(str) {
   writer.write(bytes);
   writer.close();
   const buf = await new Response(cs.readable).arrayBuffer();
-  const b = new Uint8Array(buf);
-  let bin = '';
-  for (let i = 0; i < b.length; i++) bin += String.fromCharCode(b[i]);
-  return toB64url(bin);
+  return toB64url(bytesToBinary(new Uint8Array(buf)));
 }
 
 async function gunzipB64(str) {
-  const bin = fromB64url(str);
-  const b = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
+  const b = binaryToBytes(fromB64url(str));
   const ds = new DecompressionStream('gzip');
   const writer = ds.writable.getWriter();
   writer.write(b);
@@ -41,7 +64,7 @@ async function gunzipB64(str) {
  * gzip-compressed first (when CompressionStream is available).
  * @param {Array}  formats    - Array of format objects
  * @param {string} layoutName - Top-level layout name
- * @param {Object} settings   - { physicalLayout, language }
+ * @param {Object} settings   - { physicalLayout, language, mouseModel, hotasModel }
  * @returns {Promise<string>} Full URL with #layout=... hash
  */
 export async function encodeShareUrl(formats, layoutName, settings = {}) {
@@ -49,6 +72,8 @@ export async function encodeShareUrl(formats, layoutName, settings = {}) {
     layoutName,
     physicalLayout: settings.physicalLayout ?? 'ansi-104',
     language:       settings.language       ?? 'en-US',
+    mouseModel:     settings.mouseModel     ?? 'custom',
+    hotasModel:     settings.hotasModel     ?? 'custom',
     formats,
   });
   let hash;
@@ -56,13 +81,18 @@ export async function encodeShareUrl(formats, layoutName, settings = {}) {
     const encoded = await gzipB64(payload);
     hash = GZ_PREFIX + encoded;
   } else {
-    hash = B64_PREFIX + toB64url(payload);
+    hash = B64_PREFIX + utf8ToB64url(payload);
   }
   const url = new URL(window.location.href);
   url.hash = 'layout=' + hash;
   return url.toString();
 }
 
+/**
+ * Decodes a share-link hash into its raw JSON payload. The result is
+ * untrusted — pass it through sanitizeSharedLayout() before using it.
+ * Returns null when the hash is not a share link or cannot be decoded.
+ */
 export async function decodeShareHash(hash) {
   if (!hash) return null;
   const match = hash.match(/^#?layout=(.+)$/);
@@ -73,7 +103,7 @@ export async function decodeShareHash(hash) {
     if (raw.startsWith(GZ_PREFIX)) {
       json = await gunzipB64(raw.slice(GZ_PREFIX.length));
     } else if (raw.startsWith(B64_PREFIX)) {
-      json = fromB64url(raw.slice(B64_PREFIX.length));
+      json = b64urlToUtf8(raw.slice(B64_PREFIX.length));
     } else {
       return null;
     }
