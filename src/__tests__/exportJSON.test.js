@@ -63,14 +63,14 @@ function sampleFormats() {
 describe('exportJSON — top-level fields', () => {
   it('writes the current export version and settings', async () => {
     const { data } = await runExportJSON(sampleFormats(), 'My Layout', {
-      physicalLayout: 'iso-105', language: 'de-DE', mouseModel: 'logitech-g502', hotasModel: 'virpil-cm3',
+      physicalLayout: 'iso-105', language: 'de-DE', mouseModel: 'logitech-g502x-plus', hotasModel: 'virpil-vpc',
     });
     expect(data.version).toBe(5);
     expect(data.layoutName).toBe('My Layout');
     expect(data.physicalLayout).toBe('iso-105');
     expect(data.language).toBe('de-DE');
-    expect(data.mouseModel).toBe('logitech-g502');
-    expect(data.hotasModel).toBe('virpil-cm3');
+    expect(data.mouseModel).toBe('logitech-g502x-plus');
+    expect(data.hotasModel).toBe('virpil-vpc');
   });
 
   it('defaults missing settings fields instead of writing undefined', async () => {

@@ -1,31 +1,57 @@
-import { getLayout, ALL_KEY_MAP } from './keyboardLayouts';
-import { resolveLabel, resolveDisplayLabel, DISPLAY_LABEL_OVERRIDES } from './keylabels';
+import { getLayout, ALL_KEY_MAP, LAYOUT_IDS } from './keyboardLayouts';
+import { resolveLabel, resolveDisplayLabel, LOCALE_IDS } from './keylabels';
 import { makeT, resolveAction } from './useTranslation';
 import { KEY_DEFAULT, KEY_BOUND, KEY_ACCENT, KEY_ACCENT_SPLIT, KEY_COLOR_NONE, MOD_COLORS, MOD_LABELS, MOD_KEY_IDS, MOD_CORNER, SPLIT_LABELS, modFill, resolveAccent } from './modifierConstants';
 import { getHotasLabel, getHotasModInfo } from './hotasConstants';
+import { MOUSE_PROFILES } from './mouseProfiles';
+import { HOTAS_PROFILES } from './hotasProfiles';
+
+const MOUSE_PROFILE_IDS = MOUSE_PROFILES.map(p => p.id);
+const HOTAS_PROFILE_IDS = HOTAS_PROFILES.map(p => p.id);
 
 // Reverse map: US-English label → key ID, built from the union of all layouts.
 // Used for JSON import to map human-readable labels back to key IDs.
-const LABEL_TO_KEY = Object.fromEntries(
-  Object.entries(ALL_KEY_MAP)
-    .filter(([, v]) => v.label)
-    .map(([id, v]) => [v.label, id])
-);
-// Several key pairs render the same base label on the keyboard SVG (both
-// Shift keys say "Shift", NumpadEnter says "Enter" like the main Enter key,
-// etc.) so the scan above lands on an arbitrary winner. Pin the ambiguous
-// label to the more common real-world default — exports written before
-// resolveDisplayLabel below existed can only carry the shared label, and
-// this keeps re-importing them deterministic instead of picking whichever
-// side ALL_KEY_MAP happened to iterate to last.
-Object.assign(LABEL_TO_KEY, {
+// A Map (not a plain object) so labels like "constructor" can't resolve to
+// inherited Object.prototype members.
+const LABEL_TO_KEY = new Map();
+// Keys that repeat a label already printed on the main board (numpad digits
+// say "1" like the number row, the ISO IntlBackslash says "\\" like Backslash).
+const isSecondaryKey = id => id.startsWith('Numpad') || id.startsWith('Intl');
+// Bare labels: the main-board key always wins over a secondary duplicate, so
+// "1" means the number row. Exports written before resolveDisplayLabel
+// existed can only carry the shared label.
+for (const [id, v] of Object.entries(ALL_KEY_MAP)) {
+  if (!v.label) continue;
+  const holder = LABEL_TO_KEY.get(v.label);
+  if (holder === undefined || (isSecondaryKey(holder) && !isSecondaryKey(id))) {
+    LABEL_TO_KEY.set(v.label, id);
+  }
+}
+// Remaining ambiguous pairs (both Shift keys say "Shift", etc.) are pinned to
+// the more common real-world default so re-importing is deterministic.
+for (const [label, id] of Object.entries({
   Shift: 'ShiftLeft', Ctrl: 'ControlLeft', Alt: 'AltLeft', '⊞': 'MetaLeft',
   Enter: 'Enter', '-': 'Minus', '/': 'Slash', '.': 'Period',
-});
+})) LABEL_TO_KEY.set(label, id);
 // Newer exports write the unambiguous display label (LShift, Numpad Enter,
-// etc.) instead — map those back to their key IDs too.
-for (const [id, label] of Object.entries(DISPLAY_LABEL_OVERRIDES)) {
-  LABEL_TO_KEY[label] = id;
+// Numpad 7, etc.) instead — map those back to their key IDs too.
+for (const [id, v] of Object.entries(ALL_KEY_MAP)) {
+  const display = resolveDisplayLabel(id, v, 'en-US');
+  if (display !== v.label) LABEL_TO_KEY.set(display, id);
+}
+
+// Label written to JSON exports for a key. Falls back to the raw key ID when
+// the display label would not map back to the same key on import (e.g.
+// IntlBackslash, which shares "\\" with Backslash), so a round trip is lossless.
+function exportKeyLabel(keyId) {
+  const label = resolveDisplayLabel(keyId, ALL_KEY_MAP[keyId], 'en-US');
+  return LABEL_TO_KEY.get(label) === keyId ? label : keyId;
+}
+
+// Inverse of exportKeyLabel: known label → key ID, anything else (including a
+// raw key ID) passes through unchanged.
+function importKeyId(raw) {
+  return LABEL_TO_KEY.get(raw) ?? raw;
 }
 
 // ── Keyboard SVG generation ───────────────────────────────────────────────────
@@ -319,7 +345,9 @@ function drawBindingTable(ctx, bindings, x, y, availW, S, language = 'en-US', ke
     // Color swatch — only for keyboard bindings, centred in color col
     // Matches .binding-color-swatch: 18×18, border-radius 3px, border #3a3a3a
     if (keyColors !== null && b.key) {
-      const swatchColor = keyColors[b.key] || KEY_BOUND;
+      // "No colour" is a sentinel, not a paintable value — show the default key fill.
+      const rawSwatch   = keyColors[b.key];
+      const swatchColor = rawSwatch === KEY_COLOR_NONE ? KEY_DEFAULT : rawSwatch || KEY_BOUND;
       const swatchX     = colColorC - swatchSz / 2;
       const swatchY     = rowY + (rowH - swatchSz) / 2;
       fillRoundRect  (ctx, swatchX, swatchY, swatchSz, swatchSz, 3 * S, swatchColor);
@@ -606,7 +634,7 @@ export function exportJSON(formats, layoutName, settings = {}) {
     formats: formats.map(f => ({
       name: f.name,
       bindings: f.bindings.map(b => ({
-        key:       resolveDisplayLabel(b.key, ALL_KEY_MAP[b.key], 'en-US'),
+        key:       exportKeyLabel(b.key),
         modifiers: b.modifiers,
         action:    resolveAction(b.action, t),
       })),
@@ -644,10 +672,11 @@ export async function exportPNG(formats, layoutName, settings) {
   const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
 
-  for (const format of formats) {
-    const canvas = await renderFormatToCanvas(format, layoutName, settings);
+  const names = uniqueFilenames(formats.map(f => sanitizeFilename(resolveAction(f.name, t) || 'format')));
+  for (let i = 0; i < formats.length; i++) {
+    const canvas = await renderFormatToCanvas(formats[i], layoutName, settings);
     const blob   = await new Promise(res => canvas.toBlob(res, 'image/png'));
-    zip.file(`${sanitizeFilename(resolveAction(format.name, t) || 'format')}.png`, blob);
+    zip.file(`${names[i]}.png`, blob);
   }
 
   const zipBlob = await zip.generateAsync({ type: 'blob' });
@@ -675,31 +704,43 @@ export function importFile(file, language = 'en-US') {
 
 // ── Import parsing ────────────────────────────────────────────────────────────
 
-function parseBindingsArray(arr) {
-  return (Array.isArray(arr) ? arr : []).map(b => {
+const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+const objectsIn = arr => (Array.isArray(arr) ? arr : []).filter(isObject);
+const modList   = mods => (Array.isArray(mods) ? mods : []).filter(m => typeof m === 'string').slice().sort();
+
+// Key colours end up in inline styles and in the export SVG, so accept only
+// what the colour picker can produce: hex, rgb()/rgba(), or the "none" sentinel.
+const COLOR_RE = /^(#[0-9a-f]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(,\s*[\d.]+\s*)?\))$/i;
+function parseKeyColors(kc) {
+  if (!isObject(kc)) return {};
+  return Object.fromEntries(Object.entries(kc).filter(([, v]) =>
+    typeof v === 'string' && (v === KEY_COLOR_NONE || COLOR_RE.test(v))));
+}
+
+function parseBindingsArray(arr, mapLabels = true) {
+  return objectsIn(arr).map(b => {
     const raw = String(b.key ?? '');
     return {
-      key:       LABEL_TO_KEY[raw] ?? raw,
-      modifiers: (Array.isArray(b.modifiers) ? b.modifiers : [])
-                   .filter(m => typeof m === 'string').slice().sort(),
+      key:       mapLabels ? importKeyId(raw) : raw,
+      modifiers: modList(b.modifiers),
       action:    String(b.action ?? ''),
     };
   }).filter(b => b.key);
 }
 
 function parseMouseBindingsArray(arr) {
-  return (Array.isArray(arr) ? arr : []).map(b => ({
+  return objectsIn(arr).map(b => ({
     button:    String(b.button ?? ''),
-    modifiers: (Array.isArray(b.modifiers) ? b.modifiers : []).slice().sort(),
+    modifiers: modList(b.modifiers),
     action:    String(b.action ?? ''),
     mouseKey:  String(b.mouseKey ?? b.keyboardKey ?? ''),
   })).filter(b => b.button);
 }
 
 function parseHotasBindingsArray(arr) {
-  return (Array.isArray(arr) ? arr : []).map(b => ({
+  return objectsIn(arr).map(b => ({
     input:      String(b.input ?? ''),
-    modifiers:  (Array.isArray(b.modifiers) ? b.modifiers : []).slice().sort(),
+    modifiers:  modList(b.modifiers),
     hotasMod:   String(b.hotasMod   ?? ''),
     isHotasMod: !!b.isHotasMod,
     action:     String(b.action     ?? ''),
@@ -707,39 +748,71 @@ function parseHotasBindingsArray(arr) {
   })).filter(b => b.input);
 }
 
+/**
+ * Normalises an untrusted formats array (file import, share link, or
+ * localStorage) into well-formed format objects. Non-object entries are
+ * dropped and every field is coerced to the shape the app expects.
+ * @param {*}       formats
+ * @param {boolean} mapLabels - true for JSON exports, whose keys are display
+ *                              labels; false when keys are already key IDs.
+ * @returns {Array}
+ */
+export function sanitizeFormats(formats, mapLabels = true) {
+  return objectsIn(formats).slice(0, 5).map(f => ({
+    name:          String(f.name ?? ''),
+    bindings:      parseBindingsArray(f.bindings, mapLabels),
+    keyColors:     parseKeyColors(f.keyColors),
+    mouseBindings: parseMouseBindingsArray(f.mouseBindings),
+    hotasBindings: parseHotasBindingsArray(f.hotasBindings),
+  }));
+}
+
+const knownOrNull  = (v, ids) => (typeof v === 'string' && ids.includes(v)) ? v : null;
+
+/**
+ * Validates the decoded payload of a share link. Share links carry raw key
+ * IDs, so no label mapping is applied.
+ * @returns {Object|null} sanitized layout, or null when it holds no usable formats
+ */
+export function sanitizeSharedLayout(data) {
+  if (!isObject(data)) return null;
+  const formats = sanitizeFormats(data.formats, false);
+  if (formats.length === 0) return null;
+  return {
+    layoutName:     typeof data.layoutName === 'string' ? data.layoutName.slice(0, 60) : '',
+    physicalLayout: knownOrNull(data.physicalLayout, LAYOUT_IDS),
+    language:       knownOrNull(data.language, LOCALE_IDS),
+    // Absent in links made before device models were shared.
+    mouseModel:     knownOrNull(data.mouseModel, MOUSE_PROFILE_IDS),
+    hotasModel:     knownOrNull(data.hotasModel, HOTAS_PROFILE_IDS),
+    formats,
+  };
+}
+
 export function parseJSON(text) {
   const data = JSON.parse(text);
-  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+  if (!isObject(data)) {
     throw new Error('importErrInvalid');
   }
   if (data.formats && Array.isArray(data.formats)) {
-    const formats = data.formats.slice(0, 5).map(f => ({
-      name:      String(f.name ?? ''),
-      bindings:  parseBindingsArray(f.bindings),
-      // sanitize keyColors: keep only entries where value is a string
-      keyColors: (f.keyColors && typeof f.keyColors === 'object' && !Array.isArray(f.keyColors))
-        ? Object.fromEntries(Object.entries(f.keyColors).filter(([, v]) => typeof v === 'string'))
-        : {},
-      mouseBindings: parseMouseBindingsArray(f.mouseBindings),
-      hotasBindings: parseHotasBindingsArray(f.hotasBindings),
-    }));
+    const formats = sanitizeFormats(data.formats);
+    if (formats.length === 0) throw new Error('importErrInvalid');
     if (data.version >= 3 && data.layoutName !== undefined) {
       return {
         type: 'full',
         data: {
           layoutName:     String(data.layoutName),
-          physicalLayout: data.physicalLayout ?? null,
-          language:       data.language       ?? null,
-          mouseModel:     data.mouseModel     ?? null,
-          hotasModel:     data.hotasModel     ?? null,
+          physicalLayout: knownOrNull(data.physicalLayout, LAYOUT_IDS),
+          language:       knownOrNull(data.language, LOCALE_IDS),
+          mouseModel:     knownOrNull(data.mouseModel, MOUSE_PROFILE_IDS),
+          hotasModel:     knownOrNull(data.hotasModel, HOTAS_PROFILE_IDS),
           formats,
         },
       };
     }
     return { type: 'formats', data: formats };
   }
-  const arr = Array.isArray(data) ? data : (data.bindings ?? []);
-  return { type: 'bindings', data: parseBindingsArray(arr) };
+  return { type: 'bindings', data: parseBindingsArray(data.bindings) };
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
@@ -759,8 +832,22 @@ function download(blob, filename) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
-function sanitizeFilename(name) {
-  return String(name).replace(/[^\w\s-]/g, '').replace(/\s+/g, '_').slice(0, 60) || 'keybindr';
+// Keeps letters and digits from any script (not just ASCII) so names typed in
+// Cyrillic, Japanese, etc. survive instead of collapsing to the fallback.
+export function sanitizeFilename(name) {
+  return String(name).replace(/[^\p{L}\p{M}\p{N}_\s-]/gu, '').trim().replace(/\s+/g, '_').slice(0, 60) || 'keybindr';
+}
+
+// Appends _2, _3, … to repeated names (compared case-insensitively) so files
+// added to a zip never overwrite each other.
+export function uniqueFilenames(names) {
+  const used = new Set();
+  return names.map(name => {
+    let candidate = name;
+    for (let n = 2; used.has(candidate.toLowerCase()); n++) candidate = `${name}_${n}`;
+    used.add(candidate.toLowerCase());
+    return candidate;
+  });
 }
 
 function escapeXml(str) {

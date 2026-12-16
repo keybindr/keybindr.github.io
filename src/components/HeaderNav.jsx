@@ -10,7 +10,7 @@ import { GAME_PRESETS } from '../gamePresets';
  */
 export default function HeaderNav({
   t, formats, layoutName, settings, activePreset,
-  onImportFile, onGameImportFile, onSelectPreset,
+  onImportFile, onSelectPreset,
   onShare, onOpenHelp, onOpenSettings, onShowError,
 }) {
   const [showPresets, setShowPresets]     = useState(false);
@@ -19,7 +19,6 @@ export default function HeaderNav({
   const [isExporting, setIsExporting]     = useState(false);
 
   const fileInputRef  = useRef(null);
-  const gameImportRef = useRef(null);
   const presetsRef    = useRef(null);
   const menuRef       = useRef(null);
   const hamburgerRef  = useRef(null);
@@ -46,7 +45,6 @@ export default function HeaderNav({
   }
 
   const activePresetDef = GAME_PRESETS.find(p => p.id === activePreset);
-  const gamePresetActions = activePresetDef?.importFn || activePresetDef?.exportFn ? activePresetDef : null;
 
   return (
     <>
@@ -58,13 +56,6 @@ export default function HeaderNav({
           accept=".json"
           style={{ display: 'none' }}
           onChange={onImportFile}
-        />
-        <input
-          ref={gameImportRef}
-          type="file"
-          accept={activePresetDef?.importAccept ?? ''}
-          style={{ display: 'none' }}
-          onChange={onGameImportFile}
         />
         <div className="dropdown" ref={presetsRef}>
           <button className="btn-export btn-presets" onClick={() => setShowPresets(v => !v)}>
@@ -100,21 +91,6 @@ export default function HeaderNav({
               <button className="dropdown-item" disabled={isExporting} onClick={() => menuAction(handleExportPng)}>
                 {t('exportPng')}{isExporting ? ' …' : ''}
               </button>
-              {gamePresetActions && (
-                <>
-                  <div className="dropdown-sep" />
-                  {gamePresetActions.importFn && (
-                    <button className="dropdown-item" onClick={() => menuAction(() => gameImportRef.current?.click())}>
-                      {t(gamePresetActions.importLabel)}
-                    </button>
-                  )}
-                  {gamePresetActions.exportFn && (
-                    <button className="dropdown-item" onClick={() => menuAction(() => gamePresetActions.exportFn(formats))}>
-                      {t(gamePresetActions.exportLabel)}
-                    </button>
-                  )}
-                </>
-              )}
             </div>
           )}
         </div>
@@ -138,21 +114,6 @@ export default function HeaderNav({
         </button>
         {showHamburger && (
           <div className="hamburger-menu">
-            {gamePresetActions && (
-              <>
-                {gamePresetActions.importFn && (
-                  <button className="hamburger-item" onClick={() => hamburgerAction(() => gameImportRef.current?.click())}>
-                    {gamePresetActions.importLabel}
-                  </button>
-                )}
-                {gamePresetActions.exportFn && (
-                  <button className="hamburger-item" onClick={() => hamburgerAction(() => gamePresetActions.exportFn(formats))}>
-                    {gamePresetActions.exportLabel}
-                  </button>
-                )}
-                <div className="hamburger-sep" />
-              </>
-            )}
             <button className="hamburger-item" onClick={() => hamburgerAction(onShare)}>
               {t('shareLayout')}
             </button>

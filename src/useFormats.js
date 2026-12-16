@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useState } from 'react';
 import { DEFAULT_BINDINGS } from './defaultBindings';
 import { bindingId } from './useBindings';
 import { hotasBindingId } from './hotasConstants';
@@ -30,9 +30,15 @@ const DEFAULT_FORMATS = [
   makeFormat('__t:formatOnFoot'),
 ];
 
+// Also repairs the basic shape of each stored format, so data written by an
+// older build (or corrupted in storage) can't leave `bindings`/`keyColors`
+// undefined for the rest of the app to trip over.
 function migrateBindingKeys(formats) {
-  return formats.map(f => ({
+  return formats.filter(f => f !== null && typeof f === 'object' && !Array.isArray(f)).map(f => ({
     ...f,
+    name:      typeof f.name === 'string' ? f.name : '',
+    bindings:  Array.isArray(f.bindings) ? f.bindings : [],
+    keyColors: (f.keyColors && typeof f.keyColors === 'object' && !Array.isArray(f.keyColors)) ? f.keyColors : {},
     mouseBindings: (Array.isArray(f.mouseBindings) ? f.mouseBindings : []).map(b => {
       if ('keyboardKey' in b && !('mouseKey' in b)) {
         const { keyboardKey, ...rest } = b;
@@ -52,8 +58,9 @@ function migrateBindingKeys(formats) {
 
 function loadInitial() {
   try {
-    const saved = JSON.parse(localStorage.getItem(FORMATS_KEY));
-    const formats = Array.isArray(saved) && saved.length > 0 ? migrateBindingKeys(saved) : (() => {
+    const saved    = JSON.parse(localStorage.getItem(FORMATS_KEY));
+    const migrated = Array.isArray(saved) ? migrateBindingKeys(saved) : [];
+    const formats  = migrated.length > 0 ? migrated : (() => {
       // migrate from legacy separate keys
       const oldBindings = JSON.parse(localStorage.getItem('keybindr_bindings'));
       const oldColors   = JSON.parse(localStorage.getItem('keybindr_key_colors'));
@@ -67,7 +74,7 @@ function loadInitial() {
       return DEFAULT_FORMATS.map(f => ({ ...f, bindings: [...f.bindings] }));
     })();
     const rawActive = parseInt(localStorage.getItem(ACTIVE_KEY), 10);
-    const active = isNaN(rawActive) ? 0 : Math.min(rawActive, formats.length - 1);
+    const active = isNaN(rawActive) ? 0 : Math.max(0, Math.min(rawActive, formats.length - 1));
     return { formats, active };
   } catch {
     return { formats: [makeFormat()], active: 0 };
@@ -157,50 +164,99 @@ export function reconcileKeyColors(keyColors) {
   return next;
 }
 
-const HISTORY_LIMIT = 3;
+export const HISTORY_LIMIT = 50;
 
+// A snapshot is the undoable part of the state: { formats, active }.
+const snapshotOf = s => ({ formats: s.formats, active: s.active });
+
+// True when a mutation produced nothing new (same format objects, same tab),
+// so it should not take up an undo step.
+function sameSnapshot(a, b) {
+  return a.active === b.active
+    && a.formats.length === b.formats.length
+    && a.formats.every((f, i) => f === b.formats[i]);
+}
+
+const pushPast = (past, snap) => [...past.slice(-(HISTORY_LIMIT - 1)), snap];
+
+/**
+ * Undo history lives in the same state object as the data it tracks, so every
+ * transition is a pure function of the previous state:
+ *   past / future — snapshots for undo / redo
+ *   batch         — null, or { snapshot } while several mutations are being
+ *                   grouped into one undo step (snapshot is the state before
+ *                   the first of them, null until one actually happens)
+ */
 export function useFormats() {
-  const [{ formats, active: activeIndex }, setState] = useState(loadInitial);
+  const [{ formats, active: activeIndex }, setState] = useState(
+    () => ({ ...loadInitial(), past: [], future: [], batch: null })
+  );
   const [recentColors, setRecent] = useState(loadRecent);
-  const historyRef = useRef({ past: [], future: [] });
 
   function mutate(fn) {
-    setState(prev => {
-      const next = fn(prev);
-      historyRef.current = {
-        past: [...historyRef.current.past.slice(-(HISTORY_LIMIT - 1)), prev],
-        future: [],
-      };
+    setState(s => {
+      const cur  = snapshotOf(s);
+      const next = snapshotOf(fn(cur));
+      if (sameSnapshot(cur, next)) return s;
       persist(next.formats, next.active);
-      return next;
+      if (s.batch) {
+        // Inside a batch only the first change records where to return to.
+        return { ...s, ...next, batch: s.batch.snapshot ? s.batch : { snapshot: cur } };
+      }
+      return { ...s, ...next, past: pushPast(s.past, cur), future: [] };
     });
   }
 
+  // Closes an open batch, turning everything done since it began into a
+  // single undo step.
+  const closeBatch = s => {
+    if (!s.batch) return s;
+    if (!s.batch.snapshot) return { ...s, batch: null };
+    return { ...s, past: pushPast(s.past, s.batch.snapshot), future: [], batch: null };
+  };
+
+  /** Start grouping mutations into one undo step (e.g. while a dialog is open). */
+  function beginBatch() {
+    setState(s => ({ ...closeBatch(s), batch: { snapshot: null } }));
+  }
+
+  /** Keep the grouped changes as a single undo step. */
+  function commitBatch() {
+    setState(closeBatch);
+  }
+
+  /** Throw the grouped changes away, leaving no trace in the history. */
+  function rollbackBatch() {
+    setState(s => {
+      if (!s.batch) return s;
+      if (!s.batch.snapshot) return { ...s, batch: null };
+      persist(s.batch.snapshot.formats, s.batch.snapshot.active);
+      return { ...s, ...s.batch.snapshot, batch: null };
+    });
+  }
+
+  /** Run several mutations as one undo step. */
+  function batch(fn) {
+    beginBatch();
+    fn();
+    commitBatch();
+  }
+
   function undo() {
-    setState(current => {
-      const { past, future } = historyRef.current;
-      if (past.length === 0) return current;
-      const prev = past[past.length - 1];
-      historyRef.current = {
-        past: past.slice(0, -1),
-        future: [current, ...future].slice(0, HISTORY_LIMIT),
-      };
+    setState(s => {
+      if (s.batch || s.past.length === 0) return s;
+      const prev = s.past[s.past.length - 1];
       persist(prev.formats, prev.active);
-      return prev;
+      return { ...s, ...prev, past: s.past.slice(0, -1), future: [snapshotOf(s), ...s.future].slice(0, HISTORY_LIMIT) };
     });
   }
 
   function redo() {
-    setState(current => {
-      const { past, future } = historyRef.current;
-      if (future.length === 0) return current;
-      const next = future[0];
-      historyRef.current = {
-        past: [...past.slice(-(HISTORY_LIMIT - 1)), current],
-        future: future.slice(1),
-      };
+    setState(s => {
+      if (s.batch || s.future.length === 0) return s;
+      const next = s.future[0];
       persist(next.formats, next.active);
-      return next;
+      return { ...s, ...next, past: pushPast(s.past, snapshotOf(s)), future: s.future.slice(1) };
     });
   }
 
@@ -209,8 +265,13 @@ export function useFormats() {
   }
 
   // ── Format management ─────────────────────────────────────────────────
+  // Switching tabs is navigation, not an edit — it doesn't use an undo step.
   function switchTo(i) {
-    mutate(s => ({ ...s, active: i }));
+    setState(s => {
+      if (i === s.active || i < 0 || i >= s.formats.length) return s;
+      persist(s.formats, i);
+      return { ...s, active: i };
+    });
   }
 
   function addFormat() {
@@ -472,18 +533,6 @@ export function useFormats() {
     });
   }
 
-  function restoreKeyColor(keyId, color) {
-    mutateActiveFormat(f => {
-      if (color == null) {
-        if (!(keyId in f.keyColors)) return f;
-        const kc = { ...f.keyColors };
-        delete kc[keyId];
-        return { ...f, keyColors: kc };
-      }
-      return { ...f, keyColors: { ...f.keyColors, [keyId]: color } };
-    });
-  }
-
   function clearAllKeyColors() {
     mutateActiveFormat(f => ({ ...f, keyColors: {} }));
   }
@@ -491,7 +540,7 @@ export function useFormats() {
   // ── Reset ─────────────────────────────────────────────────────────────
   function resetFormats() {
     const fresh = { formats: DEFAULT_FORMATS.map(f => ({ ...f, bindings: [...f.bindings] })), active: 0 };
-    setState(fresh);
+    setState({ ...fresh, past: [], future: [], batch: null });
     persist(fresh.formats, fresh.active);
     setRecent([]);
     safeSetItem(RECENT_KEY, '[]');
@@ -512,8 +561,8 @@ export function useFormats() {
     addOrUpdateMouseBinding, removeMouseBinding, updateMouseAction, reorderMouseBindings,
     addOrUpdateHotasBinding, removeHotasBinding, removeHotasModifier, updateHotasAction, reorderHotasBindings,
     removeOrphanHotasBindings,
-    setKeyColor, clearKeyColor, restoreKeyColor, clearAllKeyColors, addRecentColor,
+    setKeyColor, clearKeyColor, clearAllKeyColors, addRecentColor,
     resetFormats,
-    undo, redo,
+    undo, redo, batch, beginBatch, commitBatch, rollbackBatch,
   };
 }
